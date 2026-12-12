@@ -107,7 +107,8 @@ class ReconnectTests(unittest.TestCase):
                                 'YUBIKEY_PATH="' + str(self.bin / "token") + '"')
         # Keep the existing route code unmodified but stub its entry point.
         source = source.replace("# Parse command line arguments", '''
-apply_local_route_exceptions_with_retries() { echo TEST_ROUTE_REPAIR; }
+capture_ipv6_route_plan() { :; }
+apply_local_route_exceptions_with_retries() { echo TEST_ROUTE_REPAIR; return "${VPN_TEST_ROUTE_RESULT:-0}"; }
 # Parse command line arguments''')
         directory = self.root / "scripts & tools"
         directory.mkdir()
@@ -152,6 +153,13 @@ apply_local_route_exceptions_with_retries() { echo TEST_ROUTE_REPAIR; }
         result = self.run_script("connect", "--fix-routes")
         self.assertIn("TEST_ROUTE_REPAIR", result.stdout)
         self.assertTrue(self.state()["loaded"])
+
+    def test_ipv6_policy_failure_keeps_connected_vpn_and_scheduler(self):
+        self.env["VPN_TEST_ROUTE_RESULT"] = "2"
+        result = self.run_script("connect", "--fix-routes", expected=2)
+        self.assertEqual(self.state()["vpn"], "Connected")
+        self.assertTrue(self.state()["loaded"])
+        self.assertIn("status 2", result.stdout)
 
     def test_repeat_connect_replaces_job(self):
         self.run_script("connect")

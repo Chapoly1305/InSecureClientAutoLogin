@@ -172,6 +172,80 @@ source ~/.zshrc
 
 With the aliases above, use `vpnc` for a normal connection or `vpnc --fix-routes` to also repair local routes.
 
+## Apple Watch / Xcode development with VPN
+
+Keep `local_ipv6_routes.py` beside `vpn-script.sh`. Existing aliases keep working.
+Normal `vpnc` remains unchanged: no route updates and no sudo prompt.
+
+```bash
+./vpn-script.sh routes --dry-run      # inspect routes and Cisco IPv6 policy, without changing them
+./vpn-script.sh routes                # repair routes while the VPN stays connected; may prompt for sudo
+vpnc --fix-routes                     # capture local routes before connecting, then repair them
+./vpn-script.sh device-check <device-id>  # execute a live CoreDevice process-list request
+```
+
+Route repair now includes IPv6 prefixes currently assigned to the physical
+interfaces selected by `LOCAL_ROUTE_EXCEPTIONS`. It also captures exact `/128`
+Apple developer peer routes only when CoreDevice reports a connected tunnel
+and a matching live `utun` interface exists. Cached routes are revalidated
+against the current interface address before reuse; stale or reused tunnel
+interfaces are rejected. It never installs a blanket `fc00::/7` bypass or
+routes a cached developer tunnel address over Wi-Fi.
+
+The optional route snapshot is stored as `local-ipv6-routes.json` in the
+per-user application-support directory. `routes --dry-run` does not write it.
+An absent developer tunnel cannot be recreated by restoring a cached address.
+
+Exit status for route repair / dry-run:
+
+- `0`: route checks and policy inspection passed; device connectivity still needs a live request.
+- `1`: a route operation, prerequisite, or policy query failed.
+- `2`: Cisco reports `Tunnel Mode (IPv6): Drop All Traffic`. IPv6 edits/retries are skipped while IPv4 repair continues. Local route edits cannot override that VPN policy. Ask the VPN administrator about allowing local IPv6 / Client Bypass Protocol.
+
+With `connect --fix-routes`, status `1` or `2` can be returned **after the VPN
+has connected and its reconnect job has been scheduled**. Do not treat this
+as a failed authentication or blindly reconnect. `device-check` returns the
+actual live request status; cached device metadata is not a successful check.
+
+The seven-hour automatic reconnect does not perform privileged route repairs.
+If reconnect changes routes, rerun `routes` interactively.
+
+## Split tunnel with openconnect (keeps Tailscale working)
+
+`oc-connect.sh` uses the same Keychain password and yksoft OTP as `vpn-script.sh`, but runs
+`openconnect` + `vpn-slice` so only campus ranges (`129.174.0.0/16`, `10.0.0.0/8`, plus any
+extra CIDR or `*.gmu.edu` host given on the command line) go through the VPN.
+
+```bash
+brew install openconnect vpn-slice
+# Optional, for passwordless connect/disconnect (root-owned wrapper + NOPASSWD rule):
+cd sudo
+sudo install -o root -g wheel -m 755 gmu-openconnect /usr/local/libexec/gmu-openconnect
+sed "s/^alex /$USER /" gmu-openconnect.sudoers > /tmp/gmu-openconnect.sudoers
+sudo visudo -cf /tmp/gmu-openconnect.sudoers && \
+  sudo install -o root -g wheel -m 440 /tmp/gmu-openconnect.sudoers /etc/sudoers.d/gmu-openconnect
+```
+
+Shell aliases:
+
+```bash
+alias vpnc="$HOME/SecureClientAutoLogin/oc-connect.sh connect"
+alias vpnd="$HOME/SecureClientAutoLogin/oc-connect.sh disconnect"
+alias vpns="$HOME/SecureClientAutoLogin/oc-connect.sh status"
+```
+
+### Second machine: do not copy the token
+
+yksoft's counters only move forward, so a copied `~/.yksoft/default` makes two machines
+replay each other's OTPs and the server rejects them. Keep the token on one machine and have
+the other fetch each OTP from it over ssh (e.g. via Tailscale):
+
+```bash
+export GMU_OTP_HOST=alex@alexs-mac-mini   # needs key-based ssh to the token machine
+```
+
+The second machine still needs its own Keychain password entry (service `vpn-pass`).
+
 ## Automatic Reconnect
 
 After a successful `vpnc`, a user-level macOS `launchd` job disconnects and

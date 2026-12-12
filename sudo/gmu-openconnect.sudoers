@@ -1,0 +1,2 @@
+# Install: visudo -cf gmu-openconnect.sudoers && sudo install -o root -g wheel -m 440 gmu-openconnect.sudoers /etc/sudoers.d/gmu-openconnect
+alex ALL=(root) NOPASSWD: /usr/local/libexec/gmu-openconnect

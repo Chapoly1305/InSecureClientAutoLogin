@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # VPN Auto-Connect/Disconnect with Keychain
-# Usage: ./vpn-script.sh connect [--fix-routes] | disconnect | routes | status
+# Usage: ./vpn-script.sh connect [--fix-routes] | disconnect | routes [--dry-run] | device-check ID | status
 
 VPN_SERVER="vpn.gmu.edu/VS-SR"  # Update this with your VPN server
 USERNAME="jchen73"            # Update this with your username
@@ -26,6 +26,11 @@ LOCAL_ROUTE_EXCEPTIONS="
 "
 VPN_CONNECT_TIMEOUT=75  # Seconds before a stalled interactive VPN login is stopped.
 VPN_CLI="/opt/cisco/secureclient/bin/vpn"
+IPV6_ROUTE_HELPER="$(dirname -- "$SCRIPT_PATH")/local_ipv6_routes.py"
+IPV6_ROUTE_SNAPSHOT="$RECONNECT_DIR/local-ipv6-routes.json"
+IPV6_ROUTE_PLAN=""
+ROUTE_DRY_RUN=0
+ROUTE_REPAIR_STATUS=0
 
 require_command() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -370,38 +375,190 @@ EOF2
     return 1
 }
 
-apply_local_route_exceptions_with_retries() {
-    # The Cisco client keeps installing/re-asserting its routes for a while
-    # after connect, so a single fix pass gets overwritten. Apply, verify,
-    # and retry until the excluded subnets stop pointing into utun.
-    local attempts=${1:-5}
-    local delay=${2:-5}
-    local attempt=1
+local_route_interfaces() {
+    local subnet interface prefix
+    while read -r subnet interface; do
+        [ -z "$subnet" ] && continue
+        case "$subnet" in \#*) continue ;; esac
+        prefix=$(subnet_prefix "$subnet")
+        if ! interface_has_subnet_ip "$interface" "$prefix"; then
+            interface=$(find_interface_for_subnet "$prefix")
+        fi
+        case "$interface" in en[0-9]*) echo "$interface" ;; esac
+    done << EOF2
+$LOCAL_ROUTE_EXCEPTIONS
+EOF2
+}
 
+capture_ipv6_route_plan() {
+    local discover_devices="${1:-0}" devices_file="" interface result
+    local args=(--snapshot "$IPV6_ROUTE_SNAPSHOT" --interfaces)
+    if [ ! -f "$IPV6_ROUTE_HELPER" ]; then
+        echo "Error: Missing IPv6 route helper: $IPV6_ROUTE_HELPER" >&2
+        return 1
+    fi
+    while read -r interface; do
+        [ -n "$interface" ] && args+=("$interface")
+    done < <(local_route_interfaces | sort -u)
+    if [ "$ROUTE_DRY_RUN" -eq 0 ]; then args+=(--save); fi
+    if [ "$discover_devices" -eq 1 ] && command -v xcrun >/dev/null 2>&1; then
+        devices_file=$(mktemp "${TMPDIR:-/tmp}/vpn-devices.XXXXXX") || return 1
+        # Registry discovery supplies only route candidates, never connectivity proof.
+        if xcrun devicectl list devices --timeout 3 --json-output "$devices_file" >/dev/null 2>&1; then
+            args+=(--devices-json "$devices_file")
+        fi
+    fi
+    IPV6_ROUTE_PLAN=$(/sbin/ifconfig | /usr/bin/python3 "$IPV6_ROUTE_HELPER" "${args[@]}")
+    result=$?
+    [ -z "$devices_file" ] || rm -f "$devices_file"
+    return "$result"
+}
+
+apply_ipv6_route_exceptions() {
+    local prefix interface failed=0
+    # Revalidate cached interfaces: a disappeared/reused utun must never be restored.
+    capture_ipv6_route_plan || return 1
+    while read -r prefix interface; do
+        [ -z "$prefix" ] && continue
+        echo "Applying IPv6 route exception: $prefix via $interface"
+        if ! run_route_cmd -n change -inet6 -net "$prefix" -interface "$interface" >/dev/null 2>&1 &&
+           ! run_route_cmd -n add -inet6 -net "$prefix" -interface "$interface" >/dev/null 2>&1; then
+            echo "⚠ Failed to restore IPv6 route $prefix via $interface"
+            failed=1
+        fi
+    done << EOF2
+$IPV6_ROUTE_PLAN
+EOF2
+    return "$failed"
+}
+
+ipv6_routes_leaked_to_vpn() {
+    local prefix interface actual
+    while read -r prefix interface; do
+        [ -z "$prefix" ] && continue
+        actual=$(/sbin/route -n get -inet6 "${prefix%/*}" 2>/dev/null | awk '/interface:/ {print $2; exit}')
+        [ "$actual" = "$interface" ] || return 0
+    done << EOF2
+$IPV6_ROUTE_PLAN
+EOF2
+    return 1
+}
+
+report_ipv6_policy() {
+    local stats mode
+    if ! stats=$(/usr/bin/perl -e 'alarm shift; exec @ARGV' 5 "$VPN_CLI" stats 2>/dev/null); then
+        echo "⚠ Could not inspect Cisco IPv6 policy; route entries do not prove device connectivity."
+        return 1
+    fi
+    mode=$(printf '%s\n' "$stats" | awk -F ': *' '/Tunnel Mode \(IPv6\)/ {gsub(/\r/, "", $2); print $2; exit}')
+    if [ "$mode" = "Drop All Traffic" ]; then
+        echo "⚠ VPN IPv6 policy: Drop All Traffic. Local routes do not override this policy."
+        echo "  A missing Apple developer tunnel cannot be recreated from a cached device address."
+        echo "  Ask the VPN administrator about local IPv6 exceptions / Client Bypass Protocol."
+        echo "  Verify an actual device request with: $0 device-check <device-id>"
+        return 2
+    fi
+    if [ -z "$mode" ]; then
+        echo "⚠ Cisco did not report an IPv6 tunnel mode; device connectivity remains unverified."
+        return 1
+    fi
+    echo "Cisco IPv6 tunnel mode: $mode"
+    return 0
+}
+
+show_local_route_plan() {
+    local subnet interface prefix
+    capture_ipv6_route_plan 1 || return 1
+    while read -r subnet interface; do
+        [ -z "$subnet" ] && continue
+        case "$subnet" in \#*) continue ;; esac
+        prefix=$(subnet_prefix "$subnet")
+        if ! interface_has_subnet_ip "$interface" "$prefix"; then interface=$(find_interface_for_subnet "$prefix"); fi
+        [ -n "$interface" ] || continue
+        echo "IPv4: $subnet -> $interface (also repair leaked host routes)"
+    done << EOF2
+$LOCAL_ROUTE_EXCEPTIONS
+EOF2
+    while read -r prefix interface; do
+        [ -z "$prefix" ] || echo "IPv6: $prefix -> $interface"
+    done << EOF2
+$IPV6_ROUTE_PLAN
+EOF2
+    echo "Dry run: no routes, VPN sessions or snapshots changed."
+    report_ipv6_policy
+}
+
+apply_local_route_exceptions_with_retries() {
+    # Repair immediately so existing developer tunnels survive VPN route changes.
+    # Require multiple consecutive stable observations, not one optimistic sample.
+    local attempts=${1:-5} delay=${2:-5} required=${3:-2}
+    local attempt=1 stable=0 leaked failed policy_status=0
+    report_ipv6_policy || policy_status=$?
+    [ "$policy_status" -eq 1 ] && return 1
+    if [ "$policy_status" -eq 2 ]; then
+        echo "Skipping IPv6 route changes/retries; continuing IPv4 repair only."
+    fi
     while [ "$attempt" -le "$attempts" ]; do
-        apply_local_route_exceptions
-        if ! routes_leaked_to_vpn; then
-            echo "✓ Local route exceptions stable"
-            return 0
+        leaked=0
+        if routes_leaked_to_vpn || { [ "$policy_status" -eq 0 ] && ipv6_routes_leaked_to_vpn; }; then leaked=1; fi
+        failed=0
+        apply_local_route_exceptions || failed=1
+        if [ "$policy_status" -eq 0 ]; then apply_ipv6_route_exceptions || failed=1; fi
+        if [ "$failed" -eq 0 ] && ! routes_leaked_to_vpn &&
+           { [ "$policy_status" -eq 2 ] || ! ipv6_routes_leaked_to_vpn; }; then
+            if [ "$leaked" -eq 1 ]; then stable=1; else stable=$((stable + 1)); fi
+            if [ "$stable" -ge "$required" ]; then
+                if [ "$policy_status" -eq 2 ]; then
+                    echo "✓ Local IPv4 route entries stable; IPv6 blocked by VPN policy (status 2)."
+                    return 2
+                fi
+                echo "✓ Local IPv4/IPv6 route entries stable (device connectivity not yet tested)"
+                report_ipv6_policy
+                return $?
+            fi
+        else
+            stable=0
         fi
         if [ "$attempt" -lt "$attempts" ]; then
-            echo "VPN re-asserted leaked routes (attempt $attempt/$attempts); retrying in ${delay}s..."
+            echo "Checking route stability again in ${delay}s (attempt $attempt/$attempts)..."
             sleep "$delay"
         fi
         attempt=$((attempt + 1))
     done
-    echo "⚠ VPN kept re-asserting routes; run '$0 r' manually once routing settles."
+    echo "⚠ Local route repair failed or VPN kept re-asserting routes."
     return 1
+}
+
+check_device_connection() {
+    local device="$1" result_file log_file result
+    require_command xcrun || return 1
+    result_file=$(mktemp "${TMPDIR:-/tmp}/vpn-device-result.XXXXXX") || return 1
+    log_file=$(mktemp "${TMPDIR:-/tmp}/vpn-device-log.XXXXXX") || { rm -f "$result_file"; return 1; }
+    # This requires a real device RPC; device-info/list may return cached metadata.
+    xcrun devicectl device info processes --device "$device" --timeout 15 \
+        --json-output "$result_file" >"$log_file" 2>&1
+    result=$?
+    if [ "$result" -eq 0 ]; then
+        echo "✓ Live device request succeeded: $device"
+    else
+        echo "⚠ Live device request failed: $device"
+        grep -E 'ERROR:|Timed out|RecoverySuggestion' "$log_file" || true
+        report_ipv6_policy || true
+    fi
+    rm -f "$result_file" "$log_file"
+    return "$result"
 }
 
 show_usage() {
     echo "Usage: $0 {c|connect} [--fix-routes]"
     echo "       $0 {d|disconnect}"
-    echo "       $0 {r|routes|fix-routes}"
+    echo "       $0 {r|routes|fix-routes} [--dry-run]"
+    echo "       $0 device-check <device-id>"
     echo "       $0 status"
     echo "       $0 {u|update-password}"
     echo "Connect enables automatic reconnect every 7 hours; disconnect stops it."
-    echo "Connect skips route changes by default. --fix-routes enables them (requires sudo)."
+    echo "Connect skips route changes by default. --fix-routes enables local IPv4/IPv6 repair (requires sudo)."
+    echo "Route repair returns 2 when Cisco reports IPv6 Drop All Traffic; VPN may still be connected."
     exit "${1:-1}"
 }
 
@@ -414,8 +571,13 @@ update_password() {
 vpn_connect() {
     local fix_routes="${1:-0}"
     local connect_exit_code
+    ROUTE_REPAIR_STATUS=0
 
     check_prerequisites || return 1
+    if [ "$fix_routes" -eq 1 ]; then
+        # Capture precise active developer endpoints before Cisco changes IPv6 routing.
+        capture_ipv6_route_plan 1 || return 1
+    fi
     echo "Connecting to VPN..."
 
     # Retrieve password from keychain
@@ -492,12 +654,11 @@ EOF3
             echo "Connected to $VPN_SERVER"
         fi
         if [ "$fix_routes" -eq 1 ]; then
-            # The Cisco client installs its tunneled routes several seconds after
-            # the state reports Connected; fixing earlier just gets overwritten.
-            echo "Waiting for Cisco client to finish installing routes (15s)..."
-            sleep 15
-            apply_local_route_exceptions_with_retries ||
-                echo "⚠ VPN is connected, but local route repair failed."
+            apply_local_route_exceptions_with_retries 7 5 4
+            ROUTE_REPAIR_STATUS=$?
+            if [ "$ROUTE_REPAIR_STATUS" -ne 0 ]; then
+                echo "⚠ VPN is connected; local routing/device access needs attention (status $ROUTE_REPAIR_STATUS)."
+            fi
         else
             echo "Skipping local route changes. Use 'vpnc --fix-routes' or '$0 routes' if needed."
         fi
@@ -537,15 +698,23 @@ case "${1:-}" in
             1:-h|1:--help) show_usage 0 ;;
             *) show_usage ;;
         esac
-        stop_auto_reconnect && vpn_connect "$FIX_ROUTES" && start_auto_reconnect
+        stop_auto_reconnect && vpn_connect "$FIX_ROUTES" && start_auto_reconnect || exit $?
+        exit "$ROUTE_REPAIR_STATUS"
         ;;
     d|disconnect)
         [ "$#" -eq 1 ] || show_usage
         stop_auto_reconnect && vpn_disconnect
         ;;
     r|routes|fix-routes)
-        [ "$#" -eq 1 ] || show_usage
-        check_prerequisites && apply_local_route_exceptions_with_retries
+        case "$#:${2:-}" in
+            1:) check_prerequisites && capture_ipv6_route_plan 1 && apply_local_route_exceptions_with_retries ;;
+            2:--dry-run) ROUTE_DRY_RUN=1; check_prerequisites && show_local_route_plan ;;
+            *) show_usage ;;
+        esac
+        ;;
+    device-check)
+        [ "$#" -eq 2 ] && [ -n "$2" ] || show_usage
+        check_device_connection "$2"
         ;;
     status)
         [ "$#" -eq 1 ] || show_usage
