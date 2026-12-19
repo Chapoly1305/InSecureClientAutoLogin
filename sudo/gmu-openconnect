@@ -1,10 +1,13 @@
 #!/bin/bash
 # Root-owned wrapper allowed via NOPASSWD sudo (see sudo/gmu-openconnect.sudoers).
-# Only fixed openconnect invocations are possible; the VPN password arrives on stdin.
+# Only fixed openconnect invocations are possible.  stdin carries "password,otp", or with
+# --stored-pass only the OTP, the password then coming from the root-only PASSFILE (so no
+# Keychain is needed, e.g. over ssh where the login keychain stays locked).
 # Install: sudo install -o root -g wheel -m 755 gmu-openconnect /usr/local/libexec/gmu-openconnect
 #
-#   gmu-openconnect connect [-f] [extra-route ...]   # extra routes: CIDR or *.gmu.edu host
+#   gmu-openconnect connect [--stored-pass] [-f] [extra-route ...]   # routes: CIDR or *.gmu.edu host
 #   gmu-openconnect disconnect
+#   gmu-openconnect store-password            # password on stdin -> PASSFILE (root, 0600)
 set -euo pipefail
 export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
@@ -14,12 +17,15 @@ USER_ID=jchen73
 SERVER=https://vpn.gmu.edu/VS-SR
 PIDFILE=/var/run/openconnect-gmu.pid
 ROUTES="129.174.0.0/16 10.0.0.0/8"
+PASSFILE=/usr/local/etc/gmu-openconnect/password
 
 oc_pid() { pgrep -f "^$OC .*$SERVER" | head -1; }
 
 case "${1:-}" in
 connect)
     shift
+    stored=0
+    if [ "${1:-}" = "--stored-pass" ]; then stored=1; shift; fi
     bg=--background
     if [ "${1:-}" = "-f" ]; then bg=; shift; fi
     for r in "$@"; do
@@ -30,6 +36,14 @@ connect)
         fi
     done
     if [ -n "$(oc_pid)" ]; then echo "Already connected (pid $(oc_pid))"; exit 0; fi
+    if [ "$stored" -eq 1 ]; then
+        [ -s "$PASSFILE" ] || { echo "gmu-openconnect: no stored password ($PASSFILE)" >&2; exit 3; }
+        IFS= read -r tok || true
+        [[ "$tok" =~ ^[A-Za-z0-9]{6,64}$ ]] || { echo "gmu-openconnect: bad OTP on stdin" >&2; exit 2; }
+        printf '%s,%s\n' "$(cat "$PASSFILE")" "$tok" | "$OC" --protocol=anyconnect --user="$USER_ID" \
+            --passwd-on-stdin --non-inter --pid-file="$PIDFILE" $bg -s "$SLICE $ROUTES" "$SERVER"
+        exit $?
+    fi
     exec "$OC" --protocol=anyconnect --user="$USER_ID" --passwd-on-stdin --non-inter \
         --pid-file="$PIDFILE" $bg -s "$SLICE $ROUTES" "$SERVER"
     ;;
@@ -37,6 +51,16 @@ disconnect)
     p=$(oc_pid)
     if [ -n "$p" ]; then kill -INT "$p" && echo "Disconnecting (pid $p)..."; else echo "Not connected"; fi
     ;;
+store-password)
+    IFS= read -r pw || true
+    [ -n "$pw" ] || { echo "gmu-openconnect: empty password on stdin" >&2; exit 2; }
+    install -d -o root -g wheel -m 700 "$(dirname "$PASSFILE")"
+    ( umask 077; printf '%s' "$pw" > "$PASSFILE.tmp" ) && mv "$PASSFILE.tmp" "$PASSFILE"
+    echo "Stored VPN password in $PASSFILE"
+    ;;
+has-password)
+    [ -s "$PASSFILE" ]
+    ;;
 *)
-    echo "usage: gmu-openconnect {connect [-f] [route ...]|disconnect}" >&2; exit 2 ;;
+    echo "usage: gmu-openconnect {connect [--stored-pass] [-f] [route ...]|disconnect|store-password|has-password}" >&2; exit 2 ;;
 esac

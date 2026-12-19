@@ -226,6 +226,14 @@ sudo visudo -cf /tmp/gmu-openconnect.sudoers && \
   sudo install -o root -g wheel -m 440 /tmp/gmu-openconnect.sudoers /etc/sudoers.d/gmu-openconnect
 ```
 
+Over ssh the login Keychain stays locked, so reading `vpn-pass` would need
+`security unlock-keychain` (and the login password) every time. After installing the wrapper,
+store the password once in its root-only file; `connect` then never touches the Keychain:
+
+```bash
+./oc-connect.sh store-password   # reads Keychain if unlocked, else prompts; rerun after a password change
+```
+
 Shell aliases:
 
 ```bash
@@ -233,6 +241,15 @@ alias vpnc="$HOME/SecureClientAutoLogin/oc-connect.sh connect"
 alias vpnd="$HOME/SecureClientAutoLogin/oc-connect.sh disconnect"
 alias vpns="$HOME/SecureClientAutoLogin/oc-connect.sh status"
 ```
+
+`oc-connect.sh connect` (background mode) also schedules a reconnect job, label
+`local.secureclientautologin.oc-reconnect` with log `oc-reconnect.log`, that reuses the extra
+routes given on the command line. It checks every 5 minutes: if openconnect has died (sleep,
+network change, server drop) it reconnects right away, and once the connection is 7 hours old it
+does a fresh disconnect/reconnect, as described under [Automatic Reconnect](#automatic-reconnect).
+Healthy checks log nothing. It needs the passwordless wrapper and, when run over ssh, the
+stored password (`store-password`) so the job never needs the Keychain. `disconnect` and
+`connect -f` stop the job; `status` shows it.
 
 ### Second machine: do not copy the token
 
